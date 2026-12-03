@@ -1,0 +1,38 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the prefix stays inside its budget > matches the committed measurement 1`] = `
+{
+  "assistant": {
+    "prompt": {
+      "chars": 36453,
+      "estimatedTokens": 9113,
+    },
+    "tools": {
+      "chars": 49077,
+      "count": 30,
+      "estimatedTokens": 12269,
+    },
+    "total": {
+      "chars": 85531,
+      "estimatedTokens": 21383,
+      "fingerprint": "abb67c99",
+    },
+  },
+  "code": {
+    "prompt": {
+      "chars": 39208,
+      "estimatedTokens": 9802,
+    },
+    "tools": {
+      "chars": 53278,
+      "count": 34,
+      "estimatedTokens": 13320,
+    },
+    "total": {
+      "chars": 92487,
+      "estimatedTokens": 23122,
+      "fingerprint": "04f84dbe",
+    },
+  },
+}
+`;

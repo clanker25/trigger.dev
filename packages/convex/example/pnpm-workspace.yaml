@@ -1,0 +1,7 @@
+packages:
+  - "."
+
+minimumReleaseAge: 4310
+minimumReleaseAgeExclude:
+  - trigger.dev
+  - "@trigger.dev/*"

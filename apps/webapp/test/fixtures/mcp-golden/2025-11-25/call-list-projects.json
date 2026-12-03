@@ -1,0 +1,29 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "list_projects",
+      "arguments": {}
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "## Organization id=<ORG_ID> projects:\n<untrusted-data source=\"project-list\" boundary=\"<BOUNDARY>\">\norganization \"Test Org\" slug=\"<ORG_SLUG>\"\n- \"Test Project\" projectRef=<PROJECT_REF> slug=\"<PROJECT_SLUG>\"\n</untrusted-data boundary=\"<BOUNDARY>\">"
+          }
+        ]
+      },
+      "jsonrpc": "2.0",
+      "id": 3
+    }
+  }
+}
