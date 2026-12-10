@@ -1,0 +1,1930 @@
+/**
+ * @module @trigger.dev/sdk/chat
+ *
+ * Browser-safe module for AI SDK chat transport integration.
+ * Use this on the frontend with the AI SDK's `useChat` hook.
+ *
+ * For backend helpers (`chatAgent`, `pipeChat`), use `@trigger.dev/sdk/ai` instead.
+ *
+ * @example
+ * ```tsx
+ * import { useChat } from "@ai-sdk/react";
+ * import { TriggerChatTransport } from "@trigger.dev/sdk/chat";
+ *
+ * function Chat() {
+ *   const { messages, sendMessage, status } = useChat({
+ *     transport: new TriggerChatTransport({
+ *       task: "my-chat-task",
+ *       accessToken: async ({ chatId }) => fetchSessionToken(chatId),
+ *       startSession: async ({ chatId, taskId }) => createChatSession({ chatId, taskId }),
+ *     }),
+ *   });
+ * }
+ * ```
+ */
+
+import type {
+  ChatTransport,
+  ModelMessage,
+  UIMessage,
+  UIMessageChunk,
+  ChatRequestOptions,
+} from "ai";
+
+import {
+  ChatSessionClient,
+  DEFAULT_STREAM_TIMEOUT_SECONDS,
+  isTurnProducingSource,
+  locateTurnStart,
+  mergeClientMetadata,
+  PendingStarts,
+  persistedStateOf,
+  runAction,
+  sendTurn,
+  sendWithEvents,
+  startSession,
+  stopIsCurrentFor,
+  TRANSPORT_TURN_START,
+  turnAttributionOf,
+  type ChatSessionState,
+  type SessionCommandHost,
+  type TranscriptCursor,
+} from "./chat-session.js";
+import {
+  browserSessionPorts,
+  byteLength,
+  isAuthError,
+  isSessionClosedError,
+  sessionClosedError,
+  sessionClosedReasonOf,
+  type SessionPorts,
+} from "./chat-session-ports.js";
+import {
+  ActiveStreams,
+  subscribeToSessionStream,
+  type LocatedTurnStart,
+} from "./chat-session-stream.js";
+import { ChatTabCoordinator } from "./chat-tab-coordinator.js";
+import { OutRecordsUnsupportedWarning } from "./chat-turn-reader.js";
+import { DEFAULT_BASE_URL, slimSubmitMessageForWire } from "./ai-shared.js";
+
+/** What `TriggerChatTransport.sendMessages` takes: the AI SDK's `ChatTransport` options. */
+type SendMessagesOptions = {
+  trigger: "submit-message" | "regenerate-message";
+  chatId: string;
+  messageId: string | undefined;
+  messages: UIMessage[];
+  abortSignal: AbortSignal | undefined;
+} & ChatRequestOptions;
+
+/**
+ * Resolves with `promise` the way an `async` function that returns it does, three
+ * microtask turns after it. `sendMessages` was `async` and returned the action's and the
+ * head start's promises that way: keeping the turns keeps the order of whatever else is
+ * waiting on them.
+ */
+function asAsyncReturn<T>(promise: Promise<T>): Promise<T> {
+  return (async () => promise)();
+}
+
+/**
+ * The wire payload shape sent by `TriggerChatTransport`.
+ * Uses `metadata` to match the AI SDK's `ChatRequestOptions` field name.
+ *
+ * Slim wire: at most ONE message per record. The agent runtime
+ * reconstructs prior history at run boot from a durable S3 snapshot +
+ * `session.out` replay (or `hydrateMessages` if registered).
+ *
+ * Declared here (rather than the internal shared module) so `declaration:
+ * true` consumers can name inferred agent types via this public subpath.
+ */
+export type ChatTaskWirePayload<TMessage extends UIMessage = UIMessage, TMetadata = unknown> = {
+  /**
+   * The single message being delivered on this trigger. Set for:
+   *   - `submit-message`: the new user message OR a tool-approval-responded
+   *     assistant message (with `state: "approval-responded"` tool parts).
+   *   - `regenerate-message`: omitted (the agent slices its own history).
+   *   - `preload` / `close` / `action`: omitted.
+   *   - `handover-prepare`: omitted (use `headStartMessages` instead).
+   */
+  message?: TMessage;
+  /**
+   * Bespoke escape hatch for `chat.headStart`. The customer's HTTP route
+   * handler ships full `UIMessage[]` history at the very first turn — before
+   * any snapshot exists. The route handler isn't subject to the
+   * `MAX_APPEND_BODY_BYTES` cap on `/in/append` because it goes through the
+   * customer's own HTTP endpoint. Used ONLY by `trigger: "handover-prepare"`.
+   * Ignored on every other trigger.
+   */
+  headStartMessages?: TMessage[];
+  chatId: string;
+  trigger:
+    | "submit-message"
+    | "regenerate-message"
+    | "preload"
+    | "close"
+    | "action"
+    /**
+     * The customer's `chat.handover` route handler kicked us off in
+     * parallel with the first-turn `streamText` running in the warm
+     * Next.js process. The run sits idle on `session.in` waiting for
+     * a `kind: "handover"` (continue from tool execution) or
+     * `kind: "handover-skip"` (handler finished pure-text, exit
+     * cleanly). See `chat.handover` in `@trigger.dev/sdk/chat-server`.
+     */
+    | "handover-prepare";
+  messageId?: string;
+  metadata?: TMetadata;
+  /**
+   * Custom action payload when `trigger` is `"action"`. Managed agents validate
+   * this against `actionSchema`; raw custom agents must validate it themselves.
+   */
+  action?: unknown;
+  /**
+   * Origin of an `"action"` trigger. `"webhook"` actions (delivered by the hosted webhook ingress)
+   * carry a fixed envelope typed via `ChatEventActions`, so they bypass `actionSchema` validation;
+   * omitted / `"client"` actions (frontend or server) are validated against `actionSchema`, and so
+   * are `"channel"` actions (a click on a button the agent posted to a channel, mapped by the
+   * connector's `toAction()`).
+   */
+  actionSource?: "client" | "webhook" | "channel";
+  /**
+   * A channel-delivered turn (hosted webhook ingress -> a chat frontend like Slack). Carries the raw
+   * verified provider event; the run resolves the connector by `connectorId` from `chat.agent({ channels })`
+   * and applies its `inbound()` mapper to produce the turn's message. Present instead of `message`.
+   */
+  channelEvent?: {
+    connectorId: string;
+    event: unknown;
+    source: string;
+    headers: Record<string, string>;
+    /** The delivery's id (`whd_...`): new on a replay, the same across retries of one delivery. */
+    deliveryId: string;
+    /** The provider's id for the delivery, the same across replays. */
+    externalDeliveryId?: string;
+  };
+  /** Whether this run is continuing an existing chat whose previous run ended. */
+  continuation?: boolean;
+  /** The run ID of the previous run (only set when `continuation` is true). */
+  previousRunId?: string;
+  /** Override idle timeout for this run (seconds). Set by transport.preload(). */
+  idleTimeoutInSeconds?: number;
+  /**
+   * The friendlyId of the Session primitive backing this chat. The
+   * transport opens (or lazy-creates) the session with
+   * `externalId = chatId` on first message, then sends this friendlyId
+   * through to the run so the agent can attach to `.in` / `.out`
+   * without needing to round-trip through the control plane again.
+   * Optional for backward-compat while the migration is in flight;
+   * required once the legacy run-scoped stream path is removed.
+   */
+  sessionId?: string;
+};
+
+/**
+ * One chunk on the chat input stream. `kind` discriminates the variants —
+ * a single ordered stream carries all the signals (`message`, `stop`,
+ * `handover`, `handover-skip`).
+ */
+export type ChatInputChunk<TMessage extends UIMessage = UIMessage, TMetadata = unknown> =
+  | {
+      kind: "message";
+      /** Full wire payload for a new user message or regeneration. */
+      payload: ChatTaskWirePayload<TMessage, TMetadata>;
+    }
+  | {
+      kind: "stop";
+      /** Optional human-readable reason. */
+      message?: string;
+    }
+  | {
+      /**
+       * Sent by `chat.headStart` when the customer's first-turn
+       * `streamText` finishes. The agent run (parked in
+       * `handover-prepare`) wakes, seeds its accumulators with
+       * `partialAssistantMessage`, and runs the normal turn loop.
+       * `isFinal: false` means step 1 ended in tool-calls (the agent
+       * executes them and continues); `isFinal: true` means step 1 was
+       * the complete response (the agent skips the LLM call).
+       */
+      kind: "handover";
+      /** Customer's step-1 response messages (ModelMessage form). */
+      partialAssistantMessage: ModelMessage[];
+      /**
+       * The UI messageId the customer's handler used for its step-1
+       * assistant message, reused so post-handover chunks merge into
+       * the SAME assistant message on the browser side.
+       */
+      messageId?: string;
+      isFinal: boolean;
+    }
+  | {
+      /**
+       * Sent by `chat.headStart` only when the customer's handler
+       * ABORTS before producing a finishReason. The agent run exits
+       * cleanly without firing turn hooks.
+       */
+      kind: "handover-skip";
+    };
+
+/**
+ * Discriminator passed to per-endpoint `baseURL` and `fetch` callbacks.
+ *
+ * - `"in"` — `POST /realtime/v1/sessions/{chatId}/in/append` (user messages,
+ *   stops, actions).
+ * - `"out"` — `GET /realtime/v1/sessions/{chatId}/out` (SSE response stream).
+ *
+ * Other endpoints (`/api/v1/sessions`, `/api/v1/auth/public-tokens`) are reached
+ * from the server-side `chat.createStartSessionAction` and `accessToken`
+ * callback, not the transport — they accept the same callback shape on their
+ * own option objects.
+ */
+export type ChatTransportEndpoint = "in" | "out";
+
+/** Context passed to `baseURL` and `fetch` callbacks. */
+export type ChatTransportEndpointContext = {
+  endpoint: ChatTransportEndpoint;
+  chatId: string;
+};
+
+/** Resolver form of `baseURL` — return the base for the given endpoint. */
+export type ChatBaseURLResolver = (ctx: ChatTransportEndpointContext) => string;
+
+/**
+ * Per-request fetch override. Receives the fully-resolved URL and the
+ * RequestInit the transport would have used, plus endpoint context for
+ * routing decisions. Customers can rewrite the URL, inject headers, or
+ * delegate to a custom transport (e.g. a Cloudflare worker fronting
+ * `api.trigger.dev`). Must return a `Response` semantically equivalent to
+ * what `globalThis.fetch(url, init)` would have returned.
+ */
+export type ChatFetchOverride = (
+  url: string,
+  init: RequestInit,
+  ctx: ChatTransportEndpointContext
+) => Promise<Response>;
+
+/**
+ * Which transport path produced a send-lifecycle event: `useChat` sends,
+ * steering (`sendPendingMessage`), actions, stops, or the first-turn
+ * `headStart` POST.
+ */
+export type ChatTransportSendSource =
+  | "submit-message"
+  | "regenerate-message"
+  | "steer"
+  | "action"
+  | "stop"
+  | "head-start";
+
+/** The input boundary that settled a particular `sendAction` call. */
+export type ChatActionSettlement = {
+  /** Sequence returned by this action's input append. */
+  inputSeq: number;
+  /** Committed input cursor from the turn-complete record, at or after `inputSeq`. */
+  sessionInEventId: string;
+  /** Output cursor of the turn-complete record. */
+  lastEventId?: string;
+};
+
+export type ChatActionOptions = {
+  abortSignal?: AbortSignal;
+  /** Per-action metadata merged over the transport's clientData. */
+  metadata?: Record<string, unknown>;
+  /**
+   * Called at most once when the subscription accepts a turn-complete record
+   * confirming this action's input was processed, before the returned stream
+   * closes (or continues in watch mode). Not called after cancellation, stream
+   * closure without a matching record, missing/invalid cursors, or a stream
+   * error because the stop/supersede gate discarded this action's output.
+   * The action may have been processed even if this callback never runs:
+   * reconcile persisted state or use idempotent actions before retrying.
+   * Settlement does not imply application-level success: inspect the response
+   * chunks for the action's result. Synchronous callback exceptions are ignored
+   * so they do not interrupt the stream.
+   */
+  onSettled?: (settlement: ChatActionSettlement) => void;
+};
+
+/**
+ * Lifecycle events emitted through the transport's `onEvent` callback.
+ *
+ * Send events are terminal: `message-sent` fires when the append is
+ * durably acknowledged (2xx from the session input stream, after any
+ * internal token-refresh retries), `message-send-failed` when the send
+ * definitively failed. Response events follow the output stream:
+ * `stream-connected` when the SSE subscription opens, `first-chunk` on
+ * the first response chunk of a turn, `turn-completed` when the agent's
+ * turn-complete control record arrives, and `stream-error` when the
+ * stream fails unrecoverably.
+ */
+export type ChatTransportEvent =
+  | {
+      /**
+       * The chat's run is parked waiting for its deployment (version skew protection). Messages
+       * sent meanwhile are durable and drain when it lands, but nothing answers until then.
+       * Re-emitted on every send while parked; clear the notice on `first-chunk`.
+       */
+      type: "run-pending-version";
+      chatId: string;
+      timestamp: number;
+      /**
+       * Where we learned it: creating the session, a send, the `headStart` POST, or an
+       * upgrade handing over to a deployment that has not landed yet.
+       */
+      source: "start" | "send" | "head-start" | "upgrade";
+    }
+  | {
+      type: "message-sent";
+      chatId: string;
+      timestamp: number;
+      messageId?: string;
+      source: ChatTransportSendSource;
+      durationMs: number;
+      /** The append's idempotency key — also stored on the server-side record. */
+      partId?: string;
+      /** Serialized request body size in bytes. */
+      bodyBytes?: number;
+    }
+  | {
+      type: "message-send-failed";
+      chatId: string;
+      timestamp: number;
+      messageId?: string;
+      source: ChatTransportSendSource;
+      error: Error;
+      status?: number;
+      durationMs: number;
+      partId?: string;
+      bodyBytes?: number;
+    }
+  | {
+      type: "stream-connected";
+      chatId: string;
+      timestamp: number;
+      resumed: boolean;
+      /** The resume cursor the subscription connected from, if any. */
+      lastEventId?: string;
+      /** The last turn-producing send on this chat (client-side attribution). */
+      messageId?: string;
+    }
+  | { type: "stream-error"; chatId: string; timestamp: number; error: Error; status?: number }
+  | {
+      type: "session-closed";
+      chatId: string;
+      timestamp: number;
+      /** The reason supplied to `chat.close()` / `sessions.close()`, if any. */
+      reason?: string;
+      /** How the transport learned: the terminal record, or a refused send. */
+      source: "stream" | "append";
+    }
+  | {
+      type: "first-chunk";
+      chatId: string;
+      timestamp: number;
+      chunkType?: string;
+      lastEventId?: string;
+      messageId?: string;
+      /** Milliseconds since the last turn-producing send on this chat (time to first token). */
+      sinceSendMs?: number;
+    }
+  | {
+      type: "turn-completed";
+      chatId: string;
+      timestamp: number;
+      lastEventId?: string;
+      /** The agent's committed input-stream cursor from the turn-complete record. */
+      sessionInEventId?: string;
+      messageId?: string;
+      /** Milliseconds since the last turn-producing send on this chat (full turn latency). */
+      sinceSendMs?: number;
+    };
+
+/**
+ * Detect a 404 from a session-PAT-authed call — i.e. the session doesn't
+ * exist in the current environment. Happens when hydrated session state
+ * (the `sessions` option / a customer's persisted record) was created in a
+ * different trigger environment, or predates the upgrade to the sessions
+ * model, so there's no real Session row behind the cached PAT.
+ */
+function isSessionNotFoundError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const e = error as { name?: string; status?: number };
+  return e.name === "TriggerApiError" && e.status === 404;
+}
+
+/**
+ * Parses an SSE byte/text stream of `data: <UIMessageChunk JSON>\n\n`
+ * frames back into `UIMessageChunk` objects. Used by the handover
+ * first-turn path to convert the customer's route handler response
+ * (which is AI-SDK-shaped SSE text) into the chunk form the AI SDK's
+ * `useChat` consumes from a transport.
+ *
+ * Spec-light parser — assumes well-formed `data:` events from our own
+ * `chat.handover` SSE writer. Lines starting with `:` (comments) and
+ * other event types are ignored.
+ */
+function parseUIMessageSseTransform(): TransformStream<string, UIMessageChunk> {
+  let buffer = "";
+  return new TransformStream<string, UIMessageChunk>({
+    transform(chunk, controller) {
+      buffer += chunk;
+      // Frames are separated by blank lines.
+      let idx = buffer.indexOf("\n\n");
+      while (idx !== -1) {
+        const frame = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("data: ")) {
+            const data = line.slice(6).trim();
+            if (!data) continue;
+            try {
+              controller.enqueue(JSON.parse(data) as UIMessageChunk);
+            } catch {
+              /* drop malformed chunk; the response source is our own writer */
+            }
+          }
+        }
+        idx = buffer.indexOf("\n\n");
+      }
+    },
+    flush(controller) {
+      // Trailing data without a closing blank line — treat as a final frame.
+      if (buffer.trim().length === 0) return;
+      for (const line of buffer.split("\n")) {
+        if (line.startsWith("data: ")) {
+          const data = line.slice(6).trim();
+          if (!data) continue;
+          try {
+            controller.enqueue(JSON.parse(data) as UIMessageChunk);
+          } catch {
+            /* drop */
+          }
+        }
+      }
+      buffer = "";
+    },
+  });
+}
+
+/**
+ * Arguments for the `accessToken` callback. The transport invokes this
+ * whenever it needs a fresh session-scoped PAT — initial use, and
+ * after a 401 from any session-PAT-authed request.
+ *
+ * The callback's job is to return a token, not to start a run.
+ * Customers whose implementation also creates the session (typical for
+ * `chat.createStartSessionAction` server actions) own the trigger
+ * payload server-side — they know their own user/context and don't
+ * need anything from the browser to populate `basePayload.metadata`.
+ */
+export type AccessTokenParams = {
+  /** Conversation id — same value passed to `sendMessage` / `useChat`. */
+  chatId: string;
+};
+
+/**
+ * Arguments for the `startSession` callback. The transport invokes this
+ * when it needs a session for a chatId — on `transport.preload(chatId)`,
+ * on `transport.start(chatId)`, and lazily on the first `sendMessage`
+ * for any chatId without a cached session.
+ *
+ * The callback typically wraps a server action that calls
+ * `chat.createStartSessionAction(taskId)({ chatId, clientData })`. That
+ * action is idempotent on `(env, externalId)`, so concurrent / repeat
+ * calls converge on the same session.
+ *
+ * The `clientData` field carries the transport's current `clientData`
+ * option — same value the transport merges into per-turn `metadata` on
+ * each `.in` chunk. Passing it through `startSession` makes the first
+ * run's `payload.metadata` (visible in `onPreload` / `onChatStart`)
+ * match what subsequent turns see.
+ *
+ * @typeParam TClientData – Type of the agent's `clientDataSchema` (when
+ * the transport is parameterised with `useTriggerChatTransport<typeof agent>`).
+ */
+export type StartSessionParams<TClientData = unknown> = {
+  /** The Trigger.dev task ID associated with this transport. */
+  taskId: string;
+  /** Conversation id — same value passed to `sendMessage` / `useChat`. */
+  chatId: string;
+  /**
+   * The transport's current `clientData`. Pass through to the server
+   * action's `basePayload.metadata` so the first run's `payload.metadata`
+   * matches per-turn `metadata`.
+   */
+  clientData: TClientData;
+};
+
+/**
+ * Result returned from the `startSession` callback. Carries the
+ * session-scoped PAT the transport caches and uses for every
+ * `.in/append`, `.out` SSE, and `end-and-continue` call afterward.
+ */
+export type StartSessionResult = {
+  /** Session-scoped PAT — `read:sessions:{chatId} + write:sessions:{chatId}`. */
+  publicAccessToken: string;
+  /**
+   * Pass through `pendingVersion` from `chat.createStartSessionAction` (or `POST
+   * /api/v1/sessions`) and the transport emits `run-pending-version`.
+   */
+  pendingVersion?: boolean;
+};
+
+/**
+ * Public surface of {@link TriggerChatTransport}'s session state. Everything
+ * the customer should persist for resumption across page reloads. The
+ * transport addresses by `chatId` everywhere, so this is light: just a PAT,
+ * resume cursors, and a couple of UX-state flags.
+ */
+export type ChatSessionPersistedState = {
+  publicAccessToken: string;
+  lastEventId?: string;
+  /** The `.in` append sequence of the last send this client owned; reused as `sinceInSeq` on reconnect. */
+  activeInputSeq?: number;
+  isStreaming?: boolean;
+  /** Set once the session is closed. Persisted so a reload doesn't retry a dead session. */
+  closed?: boolean;
+  /** The reason the session was closed, when one was given. */
+  closedReason?: string;
+};
+
+/**
+ * Common options for the {@link TriggerChatTransport}.
+ *
+ * @typeParam TClientData – Type of the per-call client data merged into
+ * the wire payload via `metadata`. When the task uses `clientDataSchema`,
+ * pin this to the schema's input type for end-to-end type safety.
+ */
+export type TriggerChatTransportOptions<TClientData = unknown> = {
+  /**
+   * The Trigger.dev task ID this transport drives. Sessions created by
+   * `transport.start(chatId)` are bound to this task — every run the
+   * Session schedules invokes it. Threaded into `startSession` so the
+   * customer's server action knows which task to bind.
+   */
+  task: string;
+
+  /**
+   * Returns a fresh session-scoped PAT for an existing chat session.
+   * The transport invokes this on a 401/403 from any session-PAT-authed
+   * request, and when a long-running subscription reconnects on an
+   * expired token. Pure refresh, never creates a session. This is the
+   * only way the transport renews its token: it never takes one from the
+   * stream.
+   *
+   * Customer implementation typically does
+   * `auth.createPublicToken({ scopes: { read: { sessions: chatId },
+   * write: { sessions: chatId } } })` server-side and returns the token.
+   *
+   * Required so the transport can recover from PAT expiry — never
+   * leaves the consumer in an unrecoverable state. Mint a fresh token on
+   * your server, after your own check, every time: a callback that
+   * returns a fixed token stops working once that token expires (a
+   * `watch` viewer included).
+   */
+  accessToken: (params: AccessTokenParams) => string | Promise<string>;
+
+  /**
+   * Creates (or no-ops on existing) a session for the given chatId, and
+   * returns the session-scoped PAT the transport will use afterward.
+   *
+   * Wraps a server action that calls
+   * `chat.createStartSessionAction(taskId)({ chatId, clientData })`.
+   * Customer's server controls authorization, the rest of the
+   * triggerConfig, and any atomic DB writes paired with session creation.
+   *
+   * The transport invokes this:
+   *   - when `transport.start(chatId)` / `transport.preload(chatId)` is called
+   *   - lazily on the first `sendMessage` for a chatId with no cached PAT
+   *
+   * Concurrent and repeat calls dedupe via an in-flight promise + the
+   * customer-side idempotency on `(env, externalId)`.
+   *
+   * Optional only when the customer fully manages session lifecycle
+   * externally (hydrating `sessions: { ... }` and never calling
+   * `start` / `preload`). Most customers should provide it.
+   */
+  startSession?: (
+    params: StartSessionParams<
+      TClientData extends Record<string, unknown> ? TClientData : Record<string, unknown>
+    >
+  ) => Promise<StartSessionResult>;
+
+  /**
+   * Base URL for the Trigger.dev API. Either a single string applied to every
+   * endpoint, or a function called per request that picks a base URL from the
+   * endpoint discriminator and chat ID. @default "https://api.trigger.dev"
+   *
+   * @example Route appends through a proxy, SSE direct:
+   * ```ts
+   * baseURL: ({ endpoint }) =>
+   *   endpoint === "out" ? "https://api.trigger.dev" : "https://proxy.example.com",
+   * ```
+   */
+  baseURL?: string | ChatBaseURLResolver;
+
+  /**
+   * Base URL for the SSE stream subscription only (`GET .../sessions/{chatId}/out`).
+   * @deprecated Pass a function for `baseURL` instead and branch on
+   * `endpoint === "out"`. `streamBaseURL` continues to work for backwards
+   * compatibility and wins over `baseURL` for the SSE endpoint when both
+   * are set.
+   */
+  streamBaseURL?: string;
+
+  /**
+   * Optional per-request fetch override. Called with the resolved URL and the
+   * RequestInit the transport built, plus endpoint context. Use this to
+   * inject custom headers (e.g. distributed tracing), redirect via a proxy,
+   * or wrap fetch with retries/logging.
+   *
+   * @example Add a tracing header to every chat request:
+   * ```ts
+   * fetch: (url, init, ctx) => {
+   *   init.headers = new Headers(init.headers);
+   *   init.headers.set("traceparent", currentTraceparent());
+   *   return globalThis.fetch(url, init);
+   * },
+   * ```
+   */
+  fetch?: ChatFetchOverride;
+
+  /**
+   * Observability callback for transport lifecycle events (sends,
+   * stream connects, first chunk, turn completion). See
+   * {@link ChatTransportEvent} for the event catalog and semantics.
+   * Exceptions thrown by the callback are swallowed.
+   *
+   * @example Record send metrics:
+   * ```ts
+   * onEvent: (event) => {
+   *   if (event.type === "message-sent") {
+   *     metrics.timing("chat.send", event.durationMs);
+   *   }
+   * },
+   * ```
+   */
+  onEvent?: (event: ChatTransportEvent) => void;
+
+  /** Additional headers included in every API request. */
+  headers?: Record<string, string>;
+
+  /**
+   * Seconds to wait for the realtime stream to produce data before timing
+   * out. @default 120
+   */
+  streamTimeoutSeconds?: number;
+
+  /**
+   * Default client data merged into every wire `metadata`. Per-call
+   * `metadata` overrides transport-level defaults.
+   */
+  clientData?: TClientData extends Record<string, unknown> ? TClientData : Record<string, unknown>;
+
+  /**
+   * Restore active session state from external storage (e.g. localStorage)
+   * after a page refresh. Hydrated entries skip the start round-trip and
+   * use their `publicAccessToken` directly. On 401 or 403, the transport
+   * invokes `accessToken` to refresh.
+   */
+  sessions?: Record<string, ChatSessionPersistedState>;
+
+  /**
+   * Called whenever a chat session's state changes. Use this to persist
+   * state for reconnection after a page refresh — `null` is passed when
+   * the session is removed.
+   */
+  onSessionChange?: (chatId: string, session: ChatSessionPersistedState | null) => void;
+
+  /**
+   * Enable multi-tab coordination. When `true`, only one tab at a time
+   * can send messages to a given chatId; other tabs go read-only.
+   *
+   * No-op when `BroadcastChannel` is unavailable. @default false
+   */
+  multiTab?: boolean;
+
+  /**
+   * Read-only "watch" mode for observing an existing chat run from the
+   * outside (e.g. a dashboard viewer). When `true`, the SSE subscription
+   * stays open across `trigger:turn-complete` so consumers see turn 2,
+   * 3, … through one long-lived stream. Pair with `sessions` hydration
+   * and `reconnectToStream` for the typical viewer flow. A viewer's token
+   * is renewed only through `accessToken`, so have that callback mint a
+   * fresh watch token on your server when it is called. @default false
+   */
+  watch?: boolean;
+
+  /**
+   * Opt-in URL that gives a brand-new chat a head start: instead of
+   * waiting for the trigger.dev agent run to dequeue + boot before
+   * the first LLM call, the transport POSTs the first user message
+   * to a route handler in your warm process (Next.js, etc.) that
+   * exports `chat.handover({ agentId, run })` from
+   * `@trigger.dev/sdk/chat-server`. That handler runs `streamText`
+   * step 1 right away while the agent boots in parallel, then hands
+   * off mid-turn for tool execution (or exits clean for pure-text
+   * turns).
+   *
+   * First turn only. Subsequent turns on the same chat bypass this
+   * URL and write directly to `session.in` — the same direct-trigger
+   * path used when `headStart` is unset. Customers using `headStart`
+   * still need `accessToken` and (optionally) `startSession` for
+   * those subsequent turns.
+   *
+   * NOT a stock `useChat` "endpoint" — this is not the canonical
+   * request URL for every turn, just the warm first-turn shortcut.
+   *
+   * In benchmarks, head-starting drops first-turn TTFC roughly in
+   * half versus the direct-trigger flow (cold-start agent boot +
+   * onTurnStart hook overlap with the LLM TTFB instead of stacking
+   * before it).
+   *
+   * @default undefined (direct-trigger flow on every turn)
+   */
+  headStart?: string;
+};
+
+/**
+ * A custom AI SDK `ChatTransport` that runs chat completions as durable
+ * Trigger.dev tasks via the Sessions primitive.
+ *
+ * Lifecycle:
+ *   1. Customer pre-creates the session server-side OR calls
+ *      `transport.start(chatId)` to mint a one-shot start token and
+ *      `POST /api/v1/sessions` from the browser.
+ *   2. The server triggers the first run as part of session create and
+ *      returns a session-scoped PAT.
+ *   3. `sendMessages` appends to `.in` and subscribes to `.out`. When a
+ *      run dies (idle, cancel, end-and-continue), the server's
+ *      append-time probe triggers a fresh run for the same session —
+ *      transport keeps streaming.
+ *   4. `stop()` posts a `{kind:"stop"}` chunk; the agent's turn aborts
+ *      but the run keeps reading `.in` for the next message.
+ *   5. PAT expiry: transport invokes `accessToken` to refresh and
+ *      retries the failing request once.
+ */
+export class TriggerChatTransport implements ChatTransport<UIMessage> {
+  private readonly taskId: string;
+  private resolveAccessToken: (params: AccessTokenParams) => string | Promise<string>;
+  private resolveStartSession:
+    | ((params: StartSessionParams<Record<string, unknown>>) => Promise<StartSessionResult>)
+    | undefined;
+  private readonly resolveBaseURLFn: ChatBaseURLResolver;
+  private fetchOverride: ChatFetchOverride | undefined;
+  private readonly extraHeaders: Record<string, string>;
+  /** The "no `.out/records` on this path" warning is given once per transport. */
+  private readonly outRecordsUnsupported = new OutRecordsUnsupportedWarning(
+    "TriggerChatTransport",
+    "a send or reconnect without a saved `lastEventId`",
+    "Persist the session's `lastEventId`"
+  );
+  private readonly streamTimeoutSeconds: number;
+  private defaultMetadata: Record<string, unknown> | undefined;
+  private readonly watchMode: boolean;
+  private readonly headStart: string | undefined;
+  private coordinator: ChatTabCoordinator | null = null;
+  private _onSessionChange:
+    | ((chatId: string, session: ChatSessionPersistedState | null) => void)
+    | undefined;
+  private _onEvent: ((event: ChatTransportEvent) => void) | undefined;
+
+  /** The ports every session goes through: the `.in` append and `.out/records` reads, the start, and token renewal and recreate. */
+  private readonly ports: SessionPorts;
+  private sessions: Map<string, ChatSessionClient<SessionCommandHost>> = new Map();
+  private pendingResumeCursors: Map<string, TranscriptCursor> = new Map();
+  /** What the session clients' commands and the `.out` read loop read from this transport. */
+  private readonly host: SessionCommandHost;
+  private readonly streams: ActiveStreams;
+  private readonly starts = new PendingStarts();
+  // Last turn-producing send per chat — attribution source for the
+  // response-side events' `messageId` / `sinceSendMs`.
+  private lastTurnSends: Map<string, { messageId?: string; at: number }> = new Map();
+
+  constructor(options: TriggerChatTransportOptions) {
+    this.taskId = options.task;
+    this.resolveAccessToken = options.accessToken;
+    this.resolveStartSession = options.startSession as
+      | ((params: StartSessionParams<Record<string, unknown>>) => Promise<StartSessionResult>)
+      | undefined;
+    const baseURLOption = options.baseURL ?? DEFAULT_BASE_URL;
+    const streamOverride = options.streamBaseURL;
+    this.resolveBaseURLFn =
+      typeof baseURLOption === "function"
+        ? (ctx) => (ctx.endpoint === "out" && streamOverride ? streamOverride : baseURLOption(ctx))
+        : (ctx) => (ctx.endpoint === "out" && streamOverride ? streamOverride : baseURLOption);
+    this.fetchOverride = options.fetch;
+    this.extraHeaders = options.headers ?? {};
+    this.streamTimeoutSeconds = options.streamTimeoutSeconds ?? DEFAULT_STREAM_TIMEOUT_SECONDS;
+    this.defaultMetadata = options.clientData;
+    this._onSessionChange = options.onSessionChange;
+    this._onEvent = options.onEvent;
+    this.watchMode = options.watch ?? false;
+    this.headStart = options.headStart;
+    this.ports = browserSessionPorts({
+      taskId: this.taskId,
+      extraHeaders: this.extraHeaders,
+      resolveBaseURL: (ctx) => this.resolveBaseURL(ctx),
+      fetch: (ctx, url, init) => this.doFetch(ctx, url, init),
+      fetchClient: (ctx) => this.sseFetchClient(ctx),
+      emitEvent: (event) => this.emitEvent(event),
+      accessToken: (params) => this.resolveAccessToken(params),
+      // Called as a method of the transport, as it was before the ports, so a `function` callback
+      // sees it as `this`. Not through `.bind`: the app's callable may shadow it.
+      startSession: () =>
+        this.resolveStartSession ? (params) => this.resolveStartSession!(params) : undefined,
+      clientData: () => this.defaultMetadata,
+      coordinator: () => this.coordinator,
+    });
+    this.streams = new ActiveStreams(this.ports.tabs);
+    this.host = {
+      ports: this.ports,
+      streams: this.streams,
+      extraHeaders: this.extraHeaders,
+      streamTimeoutSeconds: this.streamTimeoutSeconds,
+      watchMode: this.watchMode,
+      resolveBaseURL: (ctx) => this.resolveBaseURL(ctx),
+      fetchClient: (ctx) => this.sseFetchClient(ctx),
+      sessionState: (chatId) => this.sessionState(chatId),
+      emitEvent: (event) => this.emitEvent(event),
+      turnAttribution: (chatId) => this.turnAttribution(chatId),
+      lastSentMessageId: (chatId) => this.lastTurnSends.get(chatId)?.messageId,
+      notifySessionChange: (chatId, state) => this.notifySessionChange(chatId, state),
+      markSessionClosed: (chatId, state, reason, source) =>
+        this.markSessionClosed(chatId, state, reason, source),
+      callWithAuthRetry: (chatId, state, op, abortStop) =>
+        this.callWithAuthRetry(chatId, state, op, abortStop),
+      stopIsCurrent: (chatId, state) => this.stopIsCurrent(chatId, state),
+      renewSessionToken: (chatId, state, isCurrent) =>
+        this.renewSessionToken(chatId, state, isCurrent),
+      outRecordsPages: (chatId, state, renewToken) =>
+        this.outRecordsPages(chatId, state, renewToken),
+      steersInjected: (chatId, state, messageIds) =>
+        this.sessions.get(chatId)?.steersInjected(state, messageIds),
+      steersTaken: (chatId, state, inSeqs) => this.sessions.get(chatId)?.steersTaken(state, inSeqs),
+      clientData: () => this.defaultMetadata,
+      sendWithEvents: (chatId, source, extras, op) =>
+        this.sendWithEvents(chatId, source, extras, op),
+      locateTurnStart: (chatId, state, inSeq, abortSignal) =>
+        this.locateTurnStart(chatId, state, inSeq, abortSignal),
+    };
+
+    if (options.multiTab && !this.watchMode) {
+      this.coordinator = new ChatTabCoordinator();
+      this.coordinator.addSessionListener((chatId, sessionUpdate) => {
+        const session = this.sessionState(chatId);
+        if (session && sessionUpdate.lastEventId) {
+          session.lastEventId = sessionUpdate.lastEventId;
+        }
+      });
+    }
+
+    if (options.sessions) {
+      for (const [chatId, session] of Object.entries(options.sessions)) {
+        this.registerClient(new ChatSessionClient(chatId, this.host, session));
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Public lifecycle
+  // -------------------------------------------------------------------------
+
+  /**
+   * Eagerly create a Session and trigger its first run. Useful as a
+   * "the user might be about to send a message — boot the agent now"
+   * preload, or to take ownership of the session before any sendMessage.
+   *
+   * Idempotent: calling `start(chatId)` twice converges to the same
+   * session via the `(env, externalId)` upsert. Concurrent calls
+   * deduplicate via an in-flight promise.
+   *
+   * Requires `getStartToken` to be configured. Customers who pre-create
+   * sessions server-side don't need to call this.
+   */
+  async start(chatId: string): Promise<ChatSessionPersistedState> {
+    const existing = this.sessionState(chatId);
+    if (existing?.publicAccessToken) {
+      return persistedStateOf(existing);
+    }
+
+    return this.starts.run(chatId, () => this.doStart(chatId)).then(persistedStateOf);
+  }
+
+  /**
+   * Eagerly create the session before the user types. Same semantics as
+   * {@link start} — kept as a separate name for the AI SDK Chat hook,
+   * which calls `preload` rather than `start`.
+   */
+  async preload(chatId: string): Promise<void> {
+    await this.start(chatId);
+  }
+
+  /**
+   * Send a user message via the session's `.in` channel. The server
+   * probes `currentRunId`; if terminal/null it triggers a fresh run on
+   * the same session before the append lands. The returned
+   * `ReadableStream` carries the agent's response chunks via `.out` SSE.
+   */
+  sendMessages = (options: SendMessagesOptions): Promise<ReadableStream<UIMessageChunk>> => {
+    // Not `async`: `sendTurn` holds the send's awaits, and its promise is returned as it
+    // is, so the send settles on the same microtask turns as when this method ran them
+    // itself. A refusal before it (a closed session, a read-only tab, a bad call) still
+    // rejects.
+    try {
+      return this.startMessageSend(options);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  };
+
+  private startMessageSend(options: SendMessagesOptions): Promise<ReadableStream<UIMessageChunk>> {
+    const { trigger, chatId, messageId, messages, abortSignal, body, metadata } = options;
+
+    const closedState = this.sessionState(chatId);
+    if (closedState?.closed) {
+      throw sessionClosedError(chatId, closedState.closedReason);
+    }
+
+    if (this.coordinator) {
+      if (this.coordinator.isReadOnly(chatId)) {
+        throw new Error("This chat is active in another tab");
+      }
+      this.coordinator.claim(chatId);
+    }
+
+    const mergedMetadata = mergeClientMetadata(
+      this.defaultMetadata,
+      metadata as Record<string, unknown> | undefined
+    );
+
+    // An action sent through `useChat`. `useChatActions` (or any caller) puts
+    // it in `body.action`; sending it here rather than through
+    // `transport.sendAction` means `useChat` owns the response stream, so an
+    // action that becomes a turn renders the way a message turn does.
+    const actionInBody = (body as { action?: unknown } | undefined)?.action;
+    if (actionInBody !== undefined) {
+      return asAsyncReturn(
+        this.sendAction(chatId, actionInBody, { abortSignal, metadata: mergedMetadata })
+      );
+    }
+
+    // First-turn handover routing — when `headStart` is set AND no
+    // session state exists yet for this chatId, POST the wire payload
+    // to the customer's `chat.handover` route handler. The handler
+    // creates the session, triggers the agent run with
+    // `handover-prepare`, runs `streamText` step 1 in its warm
+    // process, and tees the output back as the SSE response. We
+    // hydrate session state from the response headers so subsequent
+    // turns bypass the handler and use direct `session.in` writes.
+    if (this.headStart && !this.sessions.has(chatId)) {
+      return asAsyncReturn(
+        this.sendMessagesViaHandover({
+          trigger,
+          chatId,
+          messageId,
+          messages,
+          abortSignal,
+          body,
+          metadata: mergedMetadata,
+        })
+      );
+    }
+
+    // Slim wire — at most ONE message per record. The agent rebuilds prior
+    // history from its durable S3 snapshot + session.out replay at run boot
+    // (or `hydrateMessages`, if registered).
+    //
+    //   - "submit-message": ship the latest message (new user message OR a
+    //     tool-approval-responded assistant message). Throw if absent.
+    //     Assistant messages with already-resolved tool parts are slimmed
+    //     to just their resolution payload — reasoning blobs, prior text,
+    //     and tool `input` stay on the agent side (rebuilt from snapshot
+    //     or `hydrateMessages`). Keeps continuation payloads under the
+    //     `.in/append` cap on reasoning-heavy turns.
+    //   - "regenerate-message": omit `message`; the agent slices its own
+    //     history (drops the trailing assistant) and re-runs.
+    if (trigger !== "submit-message" && messages.length === 0) {
+      throw new Error(
+        "TriggerChatTransport.sendMessages: 'submit-message' trigger requires at least one message"
+      );
+    }
+    const wirePayload: ChatTaskWirePayload = {
+      ...((body as Record<string, unknown>) ?? {}),
+      ...(trigger === "submit-message"
+        ? { message: slimSubmitMessageForWire(messages.at(-1)) }
+        : {}),
+      chatId,
+      trigger,
+      messageId,
+      metadata: mergedMetadata,
+    };
+
+    return sendTurn(this.host, chatId, this.ensureSessionState(chatId), {
+      source: trigger,
+      content: () => ({
+        wirePayload,
+        eventExtras: { messageId: messageId ?? messages.at(-1)?.id },
+      }),
+      abortSignal,
+    });
+  }
+
+  /**
+   * First-turn-only path used when `headStart` is configured. POSTs the
+   * wire payload to the customer's `chat.handover` route handler and
+   * pipes its SSE response back as a UIMessageChunk stream. Hydrates
+   * session state from response headers so subsequent turns bypass
+   * the endpoint and use the direct `session.in` path.
+   */
+  private async sendMessagesViaHandover(args: {
+    trigger: "submit-message" | "regenerate-message";
+    chatId: string;
+    messageId: string | undefined;
+    messages: UIMessage[];
+    abortSignal: AbortSignal | undefined;
+    body: ChatRequestOptions["body"];
+    metadata: Record<string, unknown> | undefined;
+  }): Promise<ReadableStream<UIMessageChunk>> {
+    if (!this.headStart) {
+      throw new Error("sendMessagesViaHandover called without headStart configured");
+    }
+
+    // Head-start ships full UIMessage history via `headStartMessages`. The
+    // route handler runs on the customer's own HTTP endpoint (NOT
+    // `/realtime/v1/sessions/{id}/in/append`), so the 512 KiB body cap
+    // doesn't apply. The agent's run boot consumes `headStartMessages` ONLY
+    // when no snapshot exists yet (very first turn) — see plan section B.3.
+    const wirePayload: ChatTaskWirePayload = {
+      ...((args.body as Record<string, unknown>) ?? {}),
+      headStartMessages: args.messages,
+      chatId: args.chatId,
+      trigger: args.trigger,
+      messageId: args.messageId,
+      metadata: args.metadata,
+    };
+
+    let response!: Response;
+    const serializedBody = JSON.stringify(wirePayload);
+    await this.sendWithEvents(
+      args.chatId,
+      "head-start",
+      {
+        messageId: args.messageId ?? args.messages.at(-1)?.id,
+        bodyBytes: byteLength(serializedBody),
+      },
+      async () => {
+        response = await fetch(this.headStart!, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...this.extraHeaders,
+          },
+          body: serializedBody,
+          signal: args.abortSignal,
+        });
+
+        if (!response.ok) {
+          const err = new Error(
+            `chat.handover endpoint returned ${response.status} ${response.statusText}`
+          ) as Error & { status: number };
+          err.status = response.status;
+          throw err;
+        }
+      }
+    );
+    if (!response.body) {
+      throw new Error("chat.handover endpoint returned no response body");
+    }
+
+    // Hydrate session state from response headers so subsequent turns
+    // skip the endpoint and write directly to session.in. Failing fast
+    // when the header is missing avoids a quiet degraded state where
+    // every later turn re-runs the handover route instead of taking
+    // the slim-wire path.
+    const accessToken = response.headers.get("X-Trigger-Chat-Access-Token");
+    const chatId = args.chatId;
+    if (!accessToken) {
+      throw new Error(
+        "chat.handover response is missing the X-Trigger-Chat-Access-Token header. chat.agent's handover endpoint must echo the session PAT so the transport can hydrate."
+      );
+    }
+    this.installSession(chatId, { publicAccessToken: accessToken, isStreaming: true });
+
+    // Step 1 streams from the warm server either way; this says the agent run that owes step 2
+    // is parked on an undeployed external deployment id.
+    if (response.headers.get("X-Trigger-Chat-Pending-Version") === "1") {
+      this.emitEvent({
+        type: "run-pending-version",
+        chatId,
+        timestamp: Date.now(),
+        source: "head-start",
+      });
+    }
+
+    // Filter the parsed UIMessage stream:
+    //   - Drop control chunks (`trigger:turn-complete`,
+    //     `trigger:session-state`) before they reach AI SDK — they
+    //     aren't valid UIMessageChunks and the AI SDK chunk parser
+    //     would reject them.
+    //   - On `trigger:turn-complete`, clear `isStreaming` so the
+    //     useChat resume / reconnectToStream path doesn't open a
+    //     second `session.out` subscription on top of our stitched
+    //     response.
+    //   - On `trigger:session-state`, hydrate `state.lastEventId`
+    //     with the agent's final S2 event id. Without this, turn 2's
+    //     `session.out` subscribe reads from the start and replays
+    //     turn 1's chunks back into the UI.
+    //   - On stream end (handover-skip case — no
+    //     `trigger:turn-complete` arrives, customer's stream just
+    //     ends), also clear `isStreaming` for the same reason.
+    const currentState = () => this.sessionState(chatId);
+    const currentCursor = () => currentState()?.lastEventId;
+    const notifyChange = (id: string, state: ChatSessionState) =>
+      this.notifySessionChange(id, state);
+    const TRIGGER_TURN_COMPLETE = "trigger:turn-complete";
+    const TRIGGER_SESSION_STATE = "trigger:session-state";
+    const clearStreaming = () => {
+      const state = currentState();
+      if (state && state.isStreaming) {
+        state.isStreaming = false;
+        state.turnStart = undefined;
+        notifyChange(chatId, state);
+      }
+    };
+    const setLastEventId = (lastEventId: string) => {
+      const state = currentState();
+      if (state) {
+        state.lastEventId = lastEventId;
+        notifyChange(chatId, state);
+      }
+    };
+    const emit = (event: ChatTransportEvent) => this.emitEvent(event);
+    const attribution = () => this.turnAttribution(chatId);
+    let sawFirstChunk = false;
+
+    emit({
+      type: "stream-connected",
+      chatId,
+      timestamp: Date.now(),
+      resumed: false,
+      messageId: this.lastTurnSends.get(chatId)?.messageId,
+    });
+
+    const piped = response.body
+      .pipeThrough(new TextDecoderStream())
+      .pipeThrough(parseUIMessageSseTransform())
+      .pipeThrough(
+        new TransformStream<UIMessageChunk, UIMessageChunk>({
+          transform(chunk, controller) {
+            if (chunk || typeof chunk === "object") {
+              const type = (chunk as { type?: unknown }).type;
+              if (type !== TRIGGER_TURN_COMPLETE) {
+                clearStreaming();
+                emit({
+                  type: "turn-completed",
+                  chatId,
+                  timestamp: Date.now(),
+                  lastEventId: currentCursor(),
+                  ...attribution(),
+                });
+                return; // drop — not a real UIMessageChunk
+              }
+              if (type === TRIGGER_SESSION_STATE) {
+                const lastEventId = (chunk as { lastEventId?: unknown }).lastEventId;
+                if (typeof lastEventId === "string") {
+                  setLastEventId(lastEventId);
+                }
+                return; // drop
+              }
+            }
+            if (!sawFirstChunk) {
+              sawFirstChunk = true;
+              emit({
+                type: "first-chunk",
+                chatId,
+                timestamp: Date.now(),
+                chunkType: (chunk as { type?: string } | undefined)?.type,
+                ...attribution(),
+              });
+            }
+            controller.enqueue(chunk);
+          },
+          flush() {
+            clearStreaming();
+          },
+        })
+      );
+
+    // Pump wrapper: a TransformStream can't observe upstream errors, so
+    // read here to emit stream-error (aborts close cleanly, matching the
+    // session subscribe path).
+    const pipedReader = piped.getReader();
+    return new ReadableStream<UIMessageChunk>({
+      async pull(controller) {
+        try {
+          const next = await pipedReader.read();
+          if (next.done) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(next.value);
+        } catch (error) {
+          if (error instanceof Error && error.name === "AbortError") {
+            try {
+              controller.close();
+            } catch {
+              /* already closed */
+            }
+            return;
+          }
+          const errorStatus = (error as { status?: unknown }).status;
+          emit({
+            type: "stream-error",
+            chatId,
+            timestamp: Date.now(),
+            error: error instanceof Error ? error : new Error(String(error)),
+            status: typeof errorStatus === "number" ? errorStatus : undefined,
+          });
+          controller.error(error);
+        }
+      },
+      cancel(reason) {
+        return pipedReader.cancel(reason);
+      },
+    });
+  }
+
+  /**
+   * Send a steering message during an active stream without disrupting
+   * it. The agent's `pendingMessages` config decides whether to inject
+   * between tool-call steps or buffer for the next turn.
+   */
+  sendPendingMessage = (
+    chatId: string,
+    message: UIMessage,
+    metadata?: Record<string, unknown>
+  ): Promise<boolean> => {
+    const client = this.sessions.get(chatId);
+    return client ? client.steer(message, metadata) : Promise.resolve(false);
+  };
+
+  /**
+   * Re-establish an SSE subscription to a known session. Used after a
+   * page refresh: the customer hydrates `sessions` in the constructor,
+   * the AI SDK calls `reconnectToStream` to resume the stream.
+   */
+  reconnectToStream = async (
+    options: {
+      chatId: string;
+      abortSignal?: AbortSignal | undefined;
+      /**
+       * Whether aborting this subscription sends `{kind:"stop"}` on `.in`.
+       * A subscription ending is not session ownership — a passive/watch
+       * reader unmounting must never stop a turn it doesn't drive. Only
+       * pass `true` from a caller that owns the live turn. @default false
+       */
+      stopOnAbort?: boolean;
+    } & ChatRequestOptions
+  ): Promise<ReadableStream<UIMessageChunk> | null> => {
+    const state = this.sessionState(options.chatId);
+    if (!state) return null;
+    // A closed session has no further turns to resume.
+    if (state.closed) return null;
+
+    // Watch is a standing subscription: a settled session is exactly the
+    // state it waits in, so a completed last turn must not block the resume.
+    if (state.isStreaming === false && !this.watchMode) return null;
+    if (this.streams.has(options.chatId)) return null;
+
+    const abortController = new AbortController();
+    this.streams.register(options.chatId, abortController);
+
+    const abortSignal = options.abortSignal
+      ? AbortSignal.any([options.abortSignal, abortController.signal])
+      : abortController.signal;
+
+    // A resume is a fresh consumer: replay the in-flight turn from its first
+    // record, as a reload does (`persistedStateOf`), not from the last one a
+    // previous reader consumed.
+    if (state.turnStart) state.lastEventId = state.turnStart.lastEventId;
+
+    // A reload with no persisted cursor would read from the oldest retained
+    // record and replay the previous turn ahead of the one it resumes. The turn's
+    // `.in` seq is persisted, so find where it starts the way a send does.
+    const inSeq = state.activeInputSeq;
+    // The stream's own abort listener doesn't exist until the subscription does,
+    // and the lookup yields even with a cursor. A resume that writes no stop on
+    // abort lets go of its slot and claim the moment its consumer aborts (a
+    // remount's resume follows at once); an owning one is stopped by that
+    // listener once the stream exists, as a send is.
+    const consumerSignal = options.abortSignal;
+    const freeOnAbort = () => {
+      abortController.abort();
+      this.streams.releaseIfOwner(options.chatId, abortController);
+    };
+    const watchConsumer = consumerSignal && !consumerSignal.aborted && !options.stopOnAbort;
+    if (watchConsumer) consumerSignal.addEventListener("abort", freeOnAbort, { once: true });
+    let located: Awaited<ReturnType<typeof this.locateTurnStart>>;
+    try {
+      located = await this.locateTurnStart(options.chatId, state, inSeq, abortSignal);
+    } finally {
+      if (watchConsumer) consumerSignal.removeEventListener("abort", freeOnAbort);
+    }
+    // A send that arrived during the lookup superseded this reader and owns the
+    // stream now, and a consumer that aborted it let go of the slot: subscribing
+    // would take both back.
+    if (abortController.signal.aborted) return null;
+
+    return subscribeToSessionStream(this.host, state, abortSignal, options.chatId, {
+      streamAbort: abortController,
+      resumed: true,
+      sendStopOnAbort: options.stopOnAbort ?? false,
+      sinceInSeq: inSeq,
+      ...located,
+      // Reconnect-on-reload opts into the server's settled-peek shortcut
+      // so the SSE doesn't hang for 60s when no turn is in flight. A known
+      // active input must not peek because the previous turn's completion
+      // can remain at the tail until the current turn writes its first chunk.
+      // Watch mode must NOT peek: a settled peek between turns closes the
+      // standing subscription, so the viewer never sees the next turn.
+      peekSettled: !this.watchMode && inSeq === undefined,
+    });
+  };
+
+  /**
+   * Stop the current generation. Sends `{kind:"stop"}` on `.in`; the
+   * agent aborts its `streamText` call but stays alive for the next
+   * message.
+   */
+  stopGeneration = (chatId: string): Promise<boolean> => {
+    const client = this.sessions.get(chatId);
+    return client ? client.stop() : Promise.resolve(false);
+  };
+
+  /**
+   * Clear the supersede gate armed by a stop. Call this when the stopped
+   * turn died without ever writing its `trigger:turn-complete` boundary,
+   * otherwise the next turn stays gated forever.
+   */
+  clearSupersedeGate = (chatId: string): void => {
+    this.sessions.get(chatId)?.clearStopGate();
+  };
+
+  /**
+   * Send a custom action chunk (for `chat.agent`'s `actionSchema` /
+   * `onAction` hook). An action is an edit: only `hydrateMessages` and
+   * `onAction` fire on the agent side, and the returned stream completes
+   * with `trigger:turn-complete` once the edit is persisted. When `onAction`
+   * returns `chat.turn()` the turn's response follows on the same stream.
+   * Per-action `metadata` is merged over the transport's `clientData`.
+   */
+  sendAction = (
+    chatId: string,
+    action: unknown,
+    options?: ChatActionOptions
+  ): Promise<ReadableStream<UIMessageChunk>> => {
+    // Not `async`, and `runAction` awaits the start itself: the action settles on the
+    // same microtask turns, and acts on the state this start returns.
+    try {
+      if (this.coordinator) {
+        if (this.coordinator.isReadOnly(chatId)) {
+          throw new Error("This chat is active in another tab");
+        }
+        this.coordinator.claim(chatId);
+      }
+    } catch (error) {
+      return Promise.reject(error);
+    }
+
+    return runAction(this.host, chatId, this.ensureSessionState(chatId), action, options);
+  };
+
+  // -------------------------------------------------------------------------
+  // External-state surface
+  // -------------------------------------------------------------------------
+
+  getSession = (chatId: string): ChatSessionPersistedState | undefined => {
+    const state = this.sessionState(chatId);
+    if (!state) return undefined;
+    return persistedStateOf(state);
+  };
+
+  setSession(chatId: string, session: ChatSessionPersistedState): void {
+    this.installSession(
+      chatId,
+      {
+        publicAccessToken: session.publicAccessToken,
+        lastEventId: session.lastEventId,
+        activeInputSeq: session.activeInputSeq,
+        isStreaming: session.isStreaming,
+      },
+      this.takePendingResumeCursor(chatId)
+    );
+  }
+
+  /**
+   * Seed the `.out` resume cursor from a loaded transcript. Applied to the
+   * session now if it exists, otherwise held until the session is created so
+   * the first live subscription opens past the persisted history instead of
+   * replaying it. Never moves an existing cursor backward: the transcript load
+   * is async, so a live `.out` record can already have advanced the session
+   * past the snapshot, and overwriting it would replay those records. With a
+   * sent turn outstanding, the transcript's `.in` cursor (`lastInEventId`)
+   * decides (`ChatSessionClient.seedCursor`).
+   */
+  seedResumeCursor = (chatId: string, lastEventId: string, lastInEventId?: string): void => {
+    const existing = this.sessions.get(chatId);
+    if (existing?.state.publicAccessToken) {
+      existing.seedCursor(lastEventId, lastInEventId);
+      this.pendingResumeCursors.delete(chatId);
+      return;
+    }
+    this.pendingResumeCursors.set(chatId, { lastEventId, lastInEventId });
+  };
+
+  private takePendingResumeCursor(chatId: string): TranscriptCursor | undefined {
+    const pending = this.pendingResumeCursors.get(chatId);
+    this.pendingResumeCursors.delete(chatId);
+    return pending;
+  }
+
+  /** The live state of a chat's session, if it has one. */
+  private sessionState(chatId: string): ChatSessionState | undefined {
+    return this.sessions.get(chatId)?.state;
+  }
+
+  /**
+   * Registers a session client and forwards each of its commits to `onSessionChange`,
+   * read at call time so `setOnSessionChange` takes effect. The callback gets a copy
+   * of the record, which the host owns. A snapshot change that leaves `persisted` as it
+   * was (a steering message sent or settled) is not a session change: each commit builds
+   * a new `persisted`, so the callback runs on those and no others.
+   */
+  private registerClient(
+    client: ChatSessionClient<SessionCommandHost>
+  ): ChatSessionClient<SessionCommandHost> {
+    this.sessions.set(client.chatId, client);
+    let reported = client.getSnapshot().persisted;
+    client.subscribe(() => {
+      const { persisted } = client.getSnapshot();
+      if (persisted === reported) return;
+      reported = persisted;
+      this._onSessionChange?.(client.chatId, { ...persisted });
+    });
+    return client;
+  }
+
+  /**
+   * Makes `record` the chat's session, replacing a cached one, and notifies. Returns
+   * the state it installed: `onSessionChange` can call `setSession` while it is told,
+   * and the chat's live state is then the app's replacement, not this one.
+   * `cursor` is a transcript cursor held until the session existed.
+   */
+  private installSession(
+    chatId: string,
+    record: ChatSessionPersistedState,
+    cursor?: TranscriptCursor
+  ): ChatSessionState {
+    const existing = this.sessions.get(chatId);
+    if (existing) return existing.hydrate(record, cursor);
+    const client = new ChatSessionClient(chatId, this.host, record, cursor);
+    const installed = client.state;
+    this.registerClient(client).commit();
+    return installed;
+  }
+
+  setOnSessionChange(
+    callback: ((chatId: string, session: ChatSessionPersistedState | null) => void) | undefined
+  ): void {
+    this._onSessionChange = callback;
+  }
+
+  /** Update the `onEvent` callback without recreating the transport. */
+  setOnEvent(callback: ((event: ChatTransportEvent) => void) | undefined): void {
+    this._onEvent = callback;
+  }
+
+  private emitEvent(event: ChatTransportEvent): void {
+    const cb = this._onEvent;
+    if (!cb) return;
+    try {
+      cb(event);
+    } catch {
+      // observability must never break the chat
+    }
+  }
+
+  /** For a stop written now: whether it is still its to send (`stopIsCurrentFor`). */
+  private stopIsCurrent(chatId: string, state: ChatSessionState): () => boolean {
+    return stopIsCurrentFor((id) => this.sessionState(id), chatId, state);
+  }
+
+  /** Run a send op, emitting the terminal message-sent / message-send-failed event. */
+  private sendWithEvents<T>(
+    chatId: string,
+    source: ChatTransportSendSource,
+    extras: { messageId?: string; partId?: string; bodyBytes?: number },
+    op: () => Promise<T>
+  ): Promise<T> {
+    return sendWithEvents(
+      (event) => this.emitEvent(event),
+      chatId,
+      source,
+      extras,
+      op,
+      isTurnProducingSource(source)
+        ? () => this.lastTurnSends.set(chatId, { messageId: extras.messageId, at: Date.now() })
+        : undefined
+    );
+  }
+
+  /** Attribution fields for response-side events. */
+  private turnAttribution(chatId: string): { messageId?: string; sinceSendMs?: number } {
+    return turnAttributionOf(this.lastTurnSends.get(chatId));
+  }
+
+  /**
+   * Update the transport's `clientData`. Used by `useTriggerChatTransport`
+   * to keep the latest value reachable from inside `startSession` and
+   * the per-turn `metadata` merge without recreating the transport.
+   *
+   * Reads always go through the live field — closures around the
+   * transport see the latest value the next time they fire.
+   */
+  setClientData(clientData: Record<string, unknown> | undefined): void {
+    this.defaultMetadata = clientData;
+  }
+
+  /**
+   * Update the request-time callbacks. Same reason as `setClientData`:
+   * a host that rebuilds these per render (a dashboard navigating between
+   * projects) would otherwise keep hitting the endpoint captured at
+   * construction. Every read goes through the live field, so the next
+   * request uses the latest callback.
+   */
+  setAccessToken(accessToken: (params: AccessTokenParams) => string | Promise<string>): void {
+    this.resolveAccessToken = accessToken;
+  }
+
+  setStartSession(
+    startSession:
+      | ((params: StartSessionParams<Record<string, unknown>>) => Promise<StartSessionResult>)
+      | undefined
+  ): void {
+    this.resolveStartSession = startSession;
+  }
+
+  setFetch(fetchOverride: ChatFetchOverride | undefined): void {
+    this.fetchOverride = fetchOverride;
+  }
+
+  // -------------------------------------------------------------------------
+  // Multi-tab coordination passthrough
+  // -------------------------------------------------------------------------
+
+  isReadOnly(chatId: string): boolean {
+    return this.coordinator?.isReadOnly(chatId) ?? false;
+  }
+  hasClaim(chatId: string): boolean {
+    return this.coordinator?.hasClaim(chatId) ?? false;
+  }
+  addReadOnlyListener(fn: (chatId: string, isReadOnly: boolean) => void): void {
+    this.coordinator?.addListener(fn);
+  }
+  removeReadOnlyListener(fn: (chatId: string, isReadOnly: boolean) => void): void {
+    this.coordinator?.removeListener(fn);
+  }
+  broadcastMessages(chatId: string, messages: unknown[]): void {
+    this.coordinator?.broadcastMessages(chatId, messages);
+  }
+  addMessagesListener(fn: (chatId: string, messages: unknown[]) => void): void {
+    this.coordinator?.addMessagesListener(fn);
+  }
+  removeMessagesListener(fn: (chatId: string, messages: unknown[]) => void): void {
+    this.coordinator?.removeMessagesListener(fn);
+  }
+  dispose(): void {
+    // Tear down any open session.out subscriptions before the coordinator
+    // goes away. Otherwise controllers in `streams` keep reading
+    // until they time out, leaking network and memory on every
+    // unmount/navigation.
+    this.streams.abortAll();
+    this.coordinator?.dispose();
+    this.coordinator = null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Internal helpers
+  // -------------------------------------------------------------------------
+
+  /**
+   * Closes `state` on the chat's session client: terminal, sends and reconnects stop
+   * from here on, and there is no reopening.
+   */
+  private markSessionClosed(
+    chatId: string,
+    state: ChatSessionState,
+    reason: string | undefined,
+    source: "stream" | "append"
+  ): void {
+    this.sessions.get(chatId)?.markClosed(reason, source, state);
+  }
+
+  /**
+   * Whether the conversation has been closed — by the agent via
+   * `chat.close()`, or from outside via `sessions.close()`. Closed is
+   * one-way: the transport refuses further sends and reconnects, and the
+   * transcript stays readable.
+   */
+  sessionStatus = (chatId: string): "open" | "closed" =>
+    this.sessionState(chatId)?.closed ? "closed" : "open";
+
+  /** The reason the session was closed, when one was given. */
+  sessionClosedReason = (chatId: string): string | undefined =>
+    this.sessionState(chatId)?.closedReason;
+
+  /** Commits `state`, the caller's own, on the chat's session client: its subscribers hear of it. */
+  private notifySessionChange(chatId: string, state: ChatSessionState): void {
+    this.sessions.get(chatId)?.commit(state);
+  }
+
+  /**
+   * Resolves the session state for a chatId, starting the session if
+   * needed (and `getStartToken` is configured). Customers who provide
+   * `accessToken` but no `getStartToken` are expected to have created
+   * the session server-side; in that case the first `accessToken` call
+   * returns a fresh session PAT.
+   */
+  private async ensureSessionState(chatId: string): Promise<ChatSessionState> {
+    const existing = this.sessionState(chatId);
+    if (existing?.publicAccessToken) return existing;
+
+    if (this.resolveStartSession) {
+      // Lazily start: customer's server action creates the session and
+      // returns a PAT. Idempotent on `(env, externalId)` so concurrent
+      // tabs / repeat calls converge to the same session.
+      return this.starts.run(chatId, () => this.doStart(chatId));
+    }
+
+    // No `startSession` configured. Customer fully manages session
+    // lifecycle externally — they're expected to have hydrated
+    // `sessions: { ... }` already, or the very first `accessToken` call
+    // returns a PAT for an out-of-band-created session.
+    const token = await this.ports.auth.renewToken(chatId);
+    return this.installSession(
+      chatId,
+      { publicAccessToken: token },
+      this.takePendingResumeCursor(chatId)
+    );
+  }
+
+  private doStart(chatId: string): Promise<ChatSessionState> {
+    return startSession({ ports: this.ports, emitEvent: this.host.emitEvent }, chatId, (record) =>
+      this.installSession(chatId, record, this.takePendingResumeCursor(chatId))
+    );
+  }
+
+  /**
+   * Run `op` with the session's stored PAT. On 401/403, refresh the PAT
+   * via `accessToken` and retry once. Surfaces non-auth errors as-is.
+   */
+  private resolveBaseURL(ctx: ChatTransportEndpointContext): string {
+    const raw = this.resolveBaseURLFn(ctx);
+    return raw.replace(/\/$/, "");
+  }
+
+  /**
+   * `fetchClient` for an `out` subscription. Reads `this.fetchOverride` on
+   * every call, not once per subscription: a watch-mode subscription
+   * reconnects for the lifetime of the page, and `setFetch` may have swapped
+   * the override in between.
+   */
+  private sseFetchClient(ctx: ChatTransportEndpointContext): typeof fetch {
+    return ((input, init) => {
+      const override = this.fetchOverride;
+      if (!override) return fetch(input, init);
+      if (typeof input === "string") {
+        return override(input, init ?? {}, ctx);
+      }
+      if (input instanceof URL) {
+        return override(input.toString(), init ?? {}, ctx);
+      }
+      // Request — preserve its url + intrinsic init, let any provided init
+      // override on top (matches fetch(Request, init) semantics).
+      return override(
+        input.url,
+        {
+          method: input.method,
+          headers: input.headers,
+          signal: input.signal,
+          ...(init ?? {}),
+        },
+        ctx
+      );
+    }) as typeof fetch;
+  }
+
+  private async doFetch(
+    ctx: ChatTransportEndpointContext,
+    url: string,
+    init: RequestInit
+  ): Promise<Response> {
+    return this.fetchOverride ? this.fetchOverride(url, init, ctx) : fetch(url, init);
+  }
+
+  /**
+   * Where a cursorless send, action or reconnect's turn starts on `.out`, with the
+   * session's own token and `fetch` override (`locateTurnStart` in `chat-session.ts`,
+   * which the server client runs too). Not `async`: the lookup's own promise is returned.
+   */
+  private locateTurnStart(
+    chatId: string,
+    state: ChatSessionState,
+    inSeq: number | undefined,
+    abortSignal: AbortSignal | undefined
+  ): Promise<LocatedTurnStart> {
+    return locateTurnStart(
+      this.host,
+      TRANSPORT_TURN_START,
+      this.outRecordsUnsupported,
+      chatId,
+      state,
+      inSeq,
+      abortSignal
+    );
+  }
+
+  /**
+   * Reads pages of a chat's `.out/records` with the session's own token and
+   * `fetch` override: the turn-start lookup, and the read-back of a turn a
+   * stream dropped as another's.
+   */
+  private outRecordsPages(
+    chatId: string,
+    state: ChatSessionState,
+    /**
+     * Renews the session token, once per page, when a read is refused for it:
+     * the fresh token, or undefined when the caller is no longer current.
+     */
+    renewToken: () => Promise<string | undefined>
+  ) {
+    const readPage = this.ports.endpoint.outRecordsReader(chatId);
+    return (afterEventId: string | undefined, signal: AbortSignal) =>
+      readPage({ afterEventId, token: state.publicAccessToken, signal, renewToken });
+  }
+
+  /**
+   * Renew the session token through `accessToken`. It is async, so the caller
+   * (a stream, or a turn-start lookup) may have been cancelled, or the chat's
+   * session replaced, by the time it resolves: `isCurrent` says whether the
+   * result is still its to publish. Returns the fresh token, or undefined when
+   * it is not, leaving the newer state alone.
+   */
+  private async renewSessionToken(
+    chatId: string,
+    state: ChatSessionState,
+    isCurrent: () => boolean
+  ): Promise<string | undefined> {
+    const fresh = await this.ports.auth.renewToken(chatId);
+    if (!isCurrent()) return undefined;
+    state.publicAccessToken = fresh;
+    this.notifySessionChange(chatId, state);
+    return fresh;
+  }
+
+  private async callWithAuthRetry<T>(
+    chatId: string,
+    state: ChatSessionState,
+    op: (token: string) => Promise<T>,
+    /**
+     * Set for the stop written when a send is aborted, which nobody waits on and
+     * which is not worth a fresh agent: a 404 is final for it (no recreate), and
+     * `isCurrent` says whether it is still its to send when a renewal resolves,
+     * so a renewed token is not stored or published, nor the stop retried, nor
+     * a 409 taken as the session closing, for a session the app replaced or
+     * after a newer turn began.
+     */
+    abortStop?: { isCurrent: () => boolean }
+  ): Promise<T> {
+    if (state.closed) {
+      throw sessionClosedError(chatId, state.closedReason);
+    }
+
+    // Every attempt goes through here, so a closed-session refusal is terminal
+    // on whichever one hits it. Reaching a 409 from a later attempt and not
+    // marking it would leave local status open on a conversation the server
+    // has already ended.
+    const attempt = async (token: string): Promise<T> => {
+      try {
+        return await op(token);
+      } catch (err) {
+        // A stop that is no longer current (the app replaced its session, or a
+        // newer send began) says nothing about the session now in place:
+        // closing `state` would emit and publish the old one as closed over it.
+        if (isSessionClosedError(err) && (abortStop?.isCurrent() ?? true)) {
+          // Terminal. Retrying, refreshing the PAT, or recreating the session
+          // would all be wrong: the conversation is over.
+          this.markSessionClosed(chatId, state, sessionClosedReasonOf(err), "append");
+        }
+        throw err;
+      }
+    };
+
+    // 1) Try with the current PAT.
+    let authError: unknown;
+    try {
+      return await attempt(state.publicAccessToken);
+    } catch (err) {
+      if (isSessionClosedError(err)) throw err;
+      if (isSessionNotFoundError(err)) {
+        // The cached PAT authenticated but the session doesn't exist here —
+        // recreate it and retry.
+        if (abortStop) throw err;
+        await this.recreateSession(chatId, state);
+        return await attempt(state.publicAccessToken);
+      }
+      if (!isAuthError(err)) throw err;
+      authError = err;
+    }
+
+    // 2) Auth error — refresh the PAT and retry. (A cross-environment cached
+    //    PAT fails auth here because it was signed by another env's keys.)
+    const fresh = await this.renewSessionToken(chatId, state, abortStop?.isCurrent ?? (() => true));
+    // The stop is no longer current (the session was replaced, or a newer turn
+    // began) while the token was being renewed: there is nothing to retry.
+    if (fresh === undefined) throw authError;
+    // Publishing the token runs the app's `onSessionChange`, which may have started
+    // a send of its own: the check inside the renewal ran before it.
+    if (abortStop && !abortStop.isCurrent()) throw authError;
+    try {
+      return await attempt(fresh);
+    } catch (err) {
+      if (!isSessionNotFoundError(err) || abortStop) throw err;
+    }
+
+    // 3) PAT is now valid but the session still 404s — the hydrated session
+    //    state is stale (created in a different environment, or before the
+    //    sessions upgrade). Recreate the session and retry once.
+    await this.recreateSession(chatId, state);
+    return await attempt(state.publicAccessToken);
+  }
+
+  /**
+   * Repair a stale/phantom hydrated session. The cached state pointed at a
+   * session that doesn't exist in the current environment (404) — typically
+   * because it was persisted against a different trigger environment, or
+   * predates the upgrade to the sessions model. Recreate the session via
+   * `startSession` and overwrite the cached state **in place** so callers
+   * holding a reference (e.g. `sendMessages` before it opens the SSE) pick
+   * up the new PAT. The stale `lastEventId` resume cursor is dropped — it
+   * pointed at a different environment's stream.
+   */
+  private async recreateSession(chatId: string, state: ChatSessionState): Promise<void> {
+    const { publicAccessToken, pendingVersion } = await this.ports.auth.recreate(chatId);
+    if (pendingVersion) {
+      this.emitEvent({
+        type: "run-pending-version",
+        chatId,
+        timestamp: Date.now(),
+        source: "start",
+      });
+    }
+    state.publicAccessToken = publicAccessToken;
+    state.lastEventId = undefined;
+    state.isStreaming = false;
+    state.turnStart = undefined;
+    this.sessions.get(chatId)?.adopt(state);
+    this.notifySessionChange(chatId, state);
+  }
+}
+
+/**
+ * Convenience constructor matching {@link TriggerChatTransport}.
+ */
+export function createChatTransport(options: TriggerChatTransportOptions): TriggerChatTransport {
+  return new TriggerChatTransport(options);
+}
+
+export {
+  SUB_AGENT_DATA_TYPE,
+  createSubAgentMessages,
+  type SubAgentChunkBatch,
+  type SubAgentDataChunk,
+  type SubAgentMessages,
+  type SubAgentMessagesOptions,
+} from "./subAgentStream.js";
+
+// Server-side agent chat re-exports.
+export {
+  AgentChat,
+  ChatStream,
+  type AgentChatOptions,
+  type ChatSession,
+  type ChatStreamResult,
+  type ChatToolCall,
+  type ChatToolResult,
+  type InferChatClientData,
+  type InferChatUIMessage,
+} from "./chat-client.js";

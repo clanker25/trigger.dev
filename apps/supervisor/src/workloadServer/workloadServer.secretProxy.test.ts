@@ -1,0 +1,251 @@
+import { mintWorkloadDeploymentToken } from "@trigger.dev/core/v3";
+import { WORKLOAD_HEADERS } from "@trigger.dev/core/v3/workers";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SecretProxyBindings } from "../services/secretProxyBindings.js";
+import type { WorkloadServer } from "./index.js";
+
+const SECRET = "secret-proxy-workload-test-secret";
+const EXP = Math.floor(Date.UTC(2032, 0, 1) / 1000);
+const claims = {
+  deployment: "deployment_test",
+  deployment_version: "20260710.1",
+  environment_id: "env_test",
+  environment_type: "PRODUCTION",
+  org_id: "org_1",
+  project_id: "proj_1",
+};
+const completion = { ok: true, id: "run_1", outputType: "application/json" };
+
+describe.each([
+  { proxy: true, port: 18771 },
+  { proxy: false, port: 18772 },
+])("workload server with proxy=$proxy", ({ proxy, port }) => {
+  const base = `http://127.0.0.1:${port}/api/v1/workload-actions/runs/run_1/snapshots/snapshot_1`;
+  const startRunAttempt = vi.fn(async () => ({ success: true as const, data: { envVars: {} } }));
+  const continueRunExecution = vi.fn(async () => ({
+    success: true as const,
+    data: { run: { friendlyId: "run_1" }, snapshot: { friendlyId: "snapshot_2" } },
+  }));
+  const prepareStart = vi.fn(async (): Promise<unknown> => undefined);
+  const completeProxy = vi.fn(async (_caller: unknown, operation: () => Promise<unknown>) =>
+    operation()
+  );
+  const heartbeatRun = vi.fn(async () => ({
+    success: true as const,
+    data: { runToken: "refreshed" },
+  }));
+  const refresh = vi.fn(async () => {});
+  const exclusive = vi.fn(async (_runId: string, operation: () => Promise<unknown>) => operation());
+  const rebindContinued = vi.fn(async () => {});
+  const activateContinue = vi.fn(async () => {});
+  const completeRunAttempt = vi.fn(async () => ({
+    success: true as const,
+    data: { result: { attemptStatus: "RUN_FINISHED" } },
+  }));
+  const originalEnv = { ...process.env };
+  let server: WorkloadServer;
+  let token: string;
+
+  beforeAll(async () => {
+    Object.assign(process.env, {
+      TRIGGER_API_URL: "http://localhost:3030",
+      TRIGGER_WORKER_TOKEN: "test-token",
+      MANAGED_WORKER_SECRET: "test-secret",
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://localhost:4318",
+      WORKLOAD_TOKEN_SECRET: SECRET,
+      WORKLOAD_TOKEN_ENFORCEMENT: "enforce",
+    });
+    vi.resetModules();
+    const { WorkloadServer } = await import("./index.js");
+    token = await mintWorkloadDeploymentToken(
+      { ...claims, workload_network: "proxy" },
+      SECRET,
+      EXP
+    );
+    const secretProxy = proxy
+      ? ({
+          start: async () => {},
+          stop: async () => {},
+          prepareStart,
+          withStart: async (_placement: unknown, operation: () => Promise<unknown>) => operation(),
+          activateStart: async () => {},
+          tracks: () => false,
+          complete: completeProxy,
+          refresh,
+          exclusive,
+          rebindContinued,
+          activateContinue,
+        } as unknown as SecretProxyBindings)
+      : undefined;
+    server = new WorkloadServer({
+      port,
+      host: "127.0.0.1",
+      workerClient: {
+        startRunAttempt,
+        completeRunAttempt,
+        continueRunExecution,
+        heartbeatRun,
+      } as any,
+      secretProxy,
+      wideEventOpts: { service: "supervisor", env: { nodeId: "test" }, enabled: false },
+      wideEventsNoisyRoutes: false,
+    });
+    await server.start();
+  });
+
+  beforeEach(() => {
+    startRunAttempt.mockClear();
+    completeRunAttempt.mockClear();
+    continueRunExecution.mockClear();
+    prepareStart.mockReset();
+    prepareStart.mockResolvedValue(undefined);
+    completeProxy.mockClear();
+    heartbeatRun.mockClear();
+    refresh.mockClear();
+    exclusive.mockClear();
+    rebindContinued.mockClear();
+    activateContinue.mockReset();
+    continueRunExecution.mockClear();
+  });
+
+  afterAll(async () => {
+    await server?.stop();
+    for (const key of Object.keys(process.env)) {
+      if (!(key in originalEnv)) delete process.env[key];
+    }
+    Object.assign(process.env, originalEnv);
+  });
+
+  function post(path: string, body: unknown, deploymentToken = token) {
+    return fetch(`${base}/${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [WORKLOAD_HEADERS.DEPLOYMENT_ID]: deploymentToken,
+        [WORKLOAD_HEADERS.RUNNER_ID]: "runner_1",
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it.runIf(proxy)("does not use proxy lifecycle hooks for a VM without proxy mode", async () => {
+    const directToken = await mintWorkloadDeploymentToken(claims, SECRET, EXP);
+    expect((await post("attempts/start", {}, directToken)).status).toBe(200);
+    expect(
+      (
+        await fetch(`${base}/continue`, {
+          headers: {
+            [WORKLOAD_HEADERS.DEPLOYMENT_ID]: directToken,
+            [WORKLOAD_HEADERS.RUNNER_ID]: "runner_1",
+          },
+        })
+      ).status
+    ).toBe(200);
+    expect((await post("heartbeat", {}, directToken)).status).toBe(200);
+    expect((await post("attempts/complete", { completion }, directToken)).status).toBe(200);
+
+    expect(prepareStart).not.toHaveBeenCalled();
+    expect(completeProxy).not.toHaveBeenCalled();
+    expect(exclusive).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(rebindContinued).not.toHaveBeenCalled();
+    expect((startRunAttempt.mock.calls[0] as unknown[])[2]).toMatchObject({
+      supportsSecretProxy: false,
+    });
+    expect((continueRunExecution.mock.calls[0] as unknown[])[4]).toMatchObject({
+      supportsSecretProxy: false,
+    });
+  });
+
+  it(
+    "forwards starts without proxy capability when there is no placement",
+    { timeout: 3_000 },
+    async () => {
+      const res = await post("attempts/start", {});
+      expect(res.status).toBe(200);
+      // An unready supervisor, saturated lookups or a mismatch never retry.
+      if (proxy) expect(prepareStart).toHaveBeenCalledOnce();
+      expect(startRunAttempt).toHaveBeenCalledOnce();
+      expect((startRunAttempt.mock.calls[0] as unknown[])[2]).toMatchObject({
+        supportsSecretProxy: false,
+      });
+    }
+  );
+
+  it.runIf(proxy)("advertises a first-call start placement", async () => {
+    prepareStart.mockResolvedValueOnce({ bindingId: "binding_1" });
+    const res = await post("attempts/start", {});
+    expect(res.status).toBe(200);
+    expect(prepareStart).toHaveBeenCalledOnce();
+    expect(startRunAttempt).toHaveBeenCalledOnce();
+    expect((startRunAttempt.mock.calls[0] as unknown[])[2]).toMatchObject({
+      supportsSecretProxy: true,
+    });
+  });
+
+  it("refuses to continue a proxy VM without placement", { timeout: 3_000 }, async () => {
+    const res = await fetch(`${base}/continue`, {
+      headers: {
+        [WORKLOAD_HEADERS.DEPLOYMENT_ID]: token,
+        [WORKLOAD_HEADERS.RUNNER_ID]: "runner_1",
+      },
+    });
+    expect(res.status).toBe(503);
+    expect(continueRunExecution).not.toHaveBeenCalled();
+  });
+
+  it.runIf(proxy)("advertises a first-call continue placement", async () => {
+    prepareStart.mockResolvedValueOnce({ bindingId: "binding_1", restrictedNetwork: true });
+    const res = await fetch(`${base}/continue`, {
+      headers: {
+        [WORKLOAD_HEADERS.DEPLOYMENT_ID]: token,
+        [WORKLOAD_HEADERS.RUNNER_ID]: "runner_1",
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(prepareStart).toHaveBeenCalledOnce();
+    expect((continueRunExecution.mock.calls[0] as unknown[])[4]).toMatchObject({
+      supportsSecretProxy: true,
+      supportsNetworkPolicy: true,
+    });
+  });
+
+  it.runIf(proxy)(
+    "replies 503 when the continue bind fails, then binds a retried continue",
+    async () => {
+      const bound = {
+        success: true as const,
+        data: {
+          run: { friendlyId: "run_1", attemptNumber: 1 },
+          snapshot: { friendlyId: "snapshot_2" },
+          runToken: "run-token",
+          secretProxy: { allowedHosts: [] },
+        },
+      };
+      continueRunExecution.mockResolvedValueOnce(bound as any).mockResolvedValueOnce(bound as any);
+      prepareStart.mockResolvedValue({ bindingId: "binding_1" });
+      activateContinue.mockRejectedValueOnce(new Error("Secret proxy control unavailable"));
+      const request = () =>
+        fetch(`${base}/continue`, {
+          headers: {
+            [WORKLOAD_HEADERS.DEPLOYMENT_ID]: token,
+            [WORKLOAD_HEADERS.RUNNER_ID]: "runner_1",
+          },
+        });
+
+      expect((await request()).status).toBe(503);
+      const retried = await request();
+      expect(retried.status).toBe(200);
+      expect(await retried.json()).not.toHaveProperty("runToken");
+      expect(activateContinue).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it(`${proxy ? "forwards" : "strips"} the completion attempt number`, async () => {
+    const res = await post("attempts/complete", { completion, attemptNumber: 1 });
+    expect(res.status).toBe(200);
+    const body = (completeRunAttempt.mock.calls[0] as unknown[])[2];
+    if (proxy) expect(body).toMatchObject({ attemptNumber: 1 });
+    else expect(body).not.toHaveProperty("attemptNumber");
+  });
+});

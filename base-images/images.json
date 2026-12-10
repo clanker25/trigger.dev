@@ -1,0 +1,48 @@
+{
+  "packages": "busybox ca-certificates dumb-init git openssl",
+  "buildPackages": "python3 make g++",
+  "suite": "bookworm",
+  "images": [
+    {
+      "repo": "node",
+      "tag": "21-bookworm",
+      "base": "node:21.7.3-bookworm-slim@sha256:dfc05dee209a1d7adf2ef189bd97396daad4e97c6eaa85778d6f75205ba1b0fb"
+    },
+    {
+      "repo": "node",
+      "tag": "22-bookworm",
+      "base": "node:22.24.0-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070"
+    },
+    {
+      "repo": "node",
+      "tag": "24-bookworm",
+      "base": "node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8"
+    },
+    {
+      "repo": "node",
+      "tag": "26-bookworm",
+      "base": "node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f"
+    },
+    {
+      "repo": "bun",
+      "tag": "1.3-node20-bookworm",
+      "runtimeKind": "bun",
+      "base": "node:20.20.2-bookworm-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0",
+      "bunSource": "oven/bun:1.3.3-slim@sha256:5d55d9702e1c634a931f048d0ec84d35583450d6059327cb88d82edd55068556"
+    },
+    {
+      "repo": "bun",
+      "tag": "1.3-bookworm",
+      "runtimeKind": "bun",
+      "base": "debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171",
+      "bunSource": "oven/bun:1.3.14-slim@sha256:d56a2534ffd262e92c12fd3249d3924d296d97086da773f821d7d0477435ea04"
+    },
+    {
+      "repo": "bun",
+      "tag": "1.4-bookworm",
+      "runtimeKind": "bun",
+      "base": "debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171",
+      "bunSource": "oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643"
+    }
+  ]
+}

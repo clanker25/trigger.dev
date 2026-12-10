@@ -1,0 +1,72 @@
+# OS security patches come from apk, not from the node image, and the node image rarely changes.
+# Without a changing input the upgrade layer in the runner stage stays cached for months and ships
+# known-fixed CVEs. Every workflow that publishes this image sets this to the build timestamp so
+# that layer rebuilds on each publish. A local build leaves it unset and caches as usual.
+ARG PACKAGES_REFRESH=unset
+
+FROM node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS node-24-alpine
+
+WORKDIR /app
+
+FROM node-24-alpine AS pruner
+
+COPY --chown=node:node . .
+RUN npx -q turbo@2.10.0 prune --scope=supervisor --docker
+
+FROM node-24-alpine AS base
+
+RUN apk add --no-cache dumb-init
+
+COPY --chown=node:node .gitignore .gitignore
+COPY --from=pruner --chown=node:node /app/out/json/ .
+COPY --from=pruner --chown=node:node /app/out/pnpm-lock.yaml ./pnpm-lock.yaml
+COPY --from=pruner --chown=node:node /app/out/pnpm-workspace.yaml ./pnpm-workspace.yaml
+
+RUN corepack enable && corepack prepare pnpm@10.33.2 --activate
+
+FROM base AS deps-fetcher
+RUN apk add --no-cache python3-dev py3-setuptools make g++ gcc linux-headers
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store pnpm fetch --frozen-lockfile
+
+FROM deps-fetcher AS dev-deps
+ENV NODE_ENV development
+
+RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store pnpm install --frozen-lockfile --offline --ignore-scripts
+
+FROM base AS builder
+
+COPY --from=pruner --chown=node:node /app/out/full/ .
+COPY --from=dev-deps --chown=node:node /app/ .
+COPY --chown=node:node turbo.json turbo.json
+COPY --chown=node:node .configs/tsconfig.base.json .configs/tsconfig.base.json
+COPY --chown=node:node scripts/updateVersion.ts scripts/updateVersion.ts
+COPY --chown=node:node scripts/retry-prisma-generate.mjs scripts/retry-prisma-generate.mjs
+
+RUN pnpm run generate && \
+  pnpm run --filter supervisor... build&& \
+  pnpm deploy --legacy --filter=supervisor --prod /prod/supervisor
+
+FROM node-24-alpine AS runner
+
+ARG PACKAGES_REFRESH
+RUN echo "package refresh ${PACKAGES_REFRESH}" && apk upgrade --no-cache && apk add --no-cache dumb-init
+
+# The image carries no package manager: the supervisor runs on node alone. Build stages
+# keep theirs.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-v* \
+  /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
+
+ENV NODE_ENV production
+
+COPY --from=builder /prod/supervisor /app/apps/supervisor
+COPY --chown=node:node docker/scripts/distrust-cas.cjs /app/scripts/distrust-cas.cjs
+COPY --chown=node:node --chmod=755 apps/supervisor/entrypoint.sh /app/entrypoint.sh
+# Keeps `pnpm run --filter supervisor start` working for setups written for earlier images.
+COPY --chmod=755 apps/supervisor/pnpm-shim.sh /usr/local/bin/pnpm
+ENV NODE_OPTIONS=--require=/app/scripts/distrust-cas.cjs
+
+EXPOSE 8000
+USER node
+
+ENTRYPOINT [ "/app/entrypoint.sh" ]
+CMD [ "node", "/app/apps/supervisor/dist/index.js" ]
